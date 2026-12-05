@@ -1,0 +1,173 @@
+name: Build APK
+on:
+  push:
+  workflow_dispatch:
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - name: Create project
+        run: |
+          mkdir -p app/src/main/java/com/example/contactsonly
+          cat > settings.gradle <<'END'
+          pluginManagement { repositories { google(); mavenCentral(); gradlePluginPortal() } }
+          dependencyResolutionManagement { repositories { google(); mavenCentral() } }
+          include ':app'
+          END
+          cat > app/build.gradle <<'END'
+          plugins { id 'com.android.application' version '8.5.2' }
+          android {
+              namespace 'com.example.contactsonly'
+              compileSdk 34
+              defaultConfig {
+                  applicationId 'com.example.contactsonly'
+                  minSdk 29
+                  targetSdk 34
+                  versionCode 1
+                  versionName '1.0'
+              }
+          }
+          END
+          cat > app/src/main/AndroidManifest.xml <<'END'
+          <manifest xmlns:android="http://schemas.android.com/apk/res/android">
+              <uses-permission android:name="android.permission.READ_CONTACTS" />
+              <application android:label="فقط مخاطبین" android:icon="@android:drawable/sym_action_call" android:supportsRtl="true">
+                  <activity android:name=".MainActivity" android:exported="true">
+                      <intent-filter>
+                          <action android:name="android.intent.action.MAIN" />
+                          <category android:name="android.intent.category.LAUNCHER" />
+                      </intent-filter>
+                  </activity>
+                  <service android:name=".ScreenService" android:exported="true"
+                      android:permission="android.permission.BIND_SCREENING_SERVICE">
+                      <intent-filter>
+                          <action android:name="android.telecom.CallScreeningService" />
+                      </intent-filter>
+                  </service>
+              </application>
+          </manifest>
+          END
+          cat > app/src/main/java/com/example/contactsonly/ScreenService.java <<'END'
+          package com.example.contactsonly;
+
+          import android.Manifest;
+          import android.content.pm.PackageManager;
+          import android.database.Cursor;
+          import android.net.Uri;
+          import android.provider.ContactsContract.PhoneLookup;
+          import android.telecom.Call;
+          import android.telecom.CallScreeningService;
+
+          public class ScreenService extends CallScreeningService {
+              @Override
+              public void onScreenCall(Call.Details details) {
+                  if (details.getCallDirection() != Call.Details.DIRECTION_INCOMING) return;
+                  boolean enabled = getSharedPreferences("s", MODE_PRIVATE).getBoolean("on", true);
+                  CallResponse.Builder response = new CallResponse.Builder();
+                  if (enabled && !allowed(details.getHandle())) {
+                      response.setDisallowCall(true).setRejectCall(true).setSkipNotification(true);
+                  }
+                  respondToCall(details, response.build());
+              }
+
+              private boolean allowed(Uri handle) {
+                  // Without contacts access we cannot tell who is calling, so let the call through
+                  if (checkSelfPermission(Manifest.permission.READ_CONTACTS) != PackageManager.PERMISSION_GRANTED) return true;
+                  String number = handle == null ? null : handle.getSchemeSpecificPart();
+                  if (number == null || number.isEmpty()) return false; // hidden number
+                  Uri uri = Uri.withAppendedPath(PhoneLookup.CONTENT_FILTER_URI, Uri.encode(number));
+                  try (Cursor c = getContentResolver().query(uri, new String[]{PhoneLookup._ID}, null, null, null)) {
+                      return c == null || c.getCount() > 0;
+                  } catch (Exception e) {
+                      return true;
+                  }
+              }
+          }
+          END
+          cat > app/src/main/java/com/example/contactsonly/MainActivity.java <<'END'
+          package com.example.contactsonly;
+
+          import android.Manifest;
+          import android.app.Activity;
+          import android.app.role.RoleManager;
+          import android.content.SharedPreferences;
+          import android.content.pm.PackageManager;
+          import android.os.Bundle;
+          import android.view.View;
+          import android.widget.Button;
+          import android.widget.LinearLayout;
+          import android.widget.Switch;
+          import android.widget.TextView;
+
+          public class MainActivity extends Activity {
+              private TextView status;
+
+              @Override
+              protected void onCreate(Bundle state) {
+                  super.onCreate(state);
+                  LinearLayout box = new LinearLayout(this);
+                  box.setOrientation(LinearLayout.VERTICAL);
+                  box.setLayoutDirection(View.LAYOUT_DIRECTION_RTL);
+                  box.setPadding(60, 160, 60, 60);
+
+                  status = new TextView(this);
+                  status.setTextSize(20);
+                  box.addView(status);
+
+                  Button contacts = new Button(this);
+                  contacts.setText("۱. اجازه دسترسی به مخاطبین");
+                  contacts.setOnClickListener(v -> requestPermissions(new String[]{Manifest.permission.READ_CONTACTS}, 1));
+                  box.addView(contacts);
+
+                  Button role = new Button(this);
+                  role.setText("۲. انتخاب به عنوان برنامه غربال تماس");
+                  role.setOnClickListener(v -> startActivityForResult(
+                          getSystemService(RoleManager.class).createRequestRoleIntent(RoleManager.ROLE_CALL_SCREENING), 2));
+                  box.addView(role);
+
+                  SharedPreferences prefs = getSharedPreferences("s", MODE_PRIVATE);
+                  Switch toggle = new Switch(this);
+                  toggle.setText("مسدود کردن ناشناس‌ها");
+                  toggle.setTextSize(18);
+                  toggle.setChecked(prefs.getBoolean("on", true));
+                  toggle.setOnCheckedChangeListener((b, on) -> {
+                      prefs.edit().putBoolean("on", on).apply();
+                      refresh();
+                  });
+                  box.addView(toggle);
+                  setContentView(box);
+              }
+
+              @Override
+              protected void onResume() {
+                  super.onResume();
+                  refresh();
+              }
+
+              @Override
+              public void onRequestPermissionsResult(int code, String[] p, int[] r) {
+                  refresh();
+              }
+
+              private void refresh() {
+                  boolean ready = checkSelfPermission(Manifest.permission.READ_CONTACTS) == PackageManager.PERMISSION_GRANTED
+                          && getSystemService(RoleManager.class).isRoleHeld(RoleManager.ROLE_CALL_SCREENING);
+                  boolean on = getSharedPreferences("s", MODE_PRIVATE).getBoolean("on", true);
+                  status.setText(!ready ? "هنوز فعال نیست. دکمه ۱ و ۲ را بزنید."
+                          : on ? "فعال است: فقط مخاطبین می‌توانند زنگ بزنند." : "خاموش است: همه می‌توانند زنگ بزنند.");
+              }
+          }
+          END
+      - name: Build
+        run: gradle :app:assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: contacts-only-apk
+          path: app/build/outputs/apk/debug/app-debug.apk
